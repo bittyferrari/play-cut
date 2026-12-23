@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import subprocess
 import sys
@@ -209,14 +210,22 @@ def probe(path: str) -> MediaInfo:
     return info
 
 
-def list_keyframes(path: str, t0: float, t1: float) -> list[float]:
+def list_keyframes(path: str, t0: float, t1: float, origin: float = 0.0) -> list[float]:
     """列出 [t0, t1] 區間內視訊流的關鍵影格時間（秒）。
 
     只讀取 packet header，不解碼，所以即使是長片也很快。
+
+    origin = 容器的 start_time。ffprobe 的 pts_time / read_intervals 用的是容器原始時間，
+    但播放器時間軸和 ffmpeg 的 -ss 都是「扣掉 start_time 之後」的時間。
+    傳入 origin 後，t0/t1 與回傳值都是扣掉 start_time 的時間，可以直接拿去給 -ss 用。
+    （MKV / TS / 有 edit list 的 MP4 常常 start_time ≠ 0，沒換算的話智慧剪輯的接點會錯位，
+    造成接縫後畫面重播一段、聲音整個對不上。）
     """
     t0 = max(0.0, t0)
     if t1 <= t0:
         t1 = t0 + 1.0
+    t0 += origin
+    t1 += origin
     cmd = [
         Tools.ffprobe(), "-v", "error",
         "-select_streams", "v:0",
@@ -232,11 +241,12 @@ def list_keyframes(path: str, t0: float, t1: float) -> list[float]:
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2:
             continue
-        flags = parts[-1]
+        # TS 等格式每行最後會多一個空欄位（side data），不能直接拿 parts[-1] 當 flags
+        flags = next((p for p in parts if p and re.fullmatch(r"[A-Z_]+", p)), "")
         if "K" not in flags:
             continue
         ts = None
-        for p in parts[:-1]:
+        for p in parts:
             if p and p != "N/A":
                 try:
                     ts = float(p)
@@ -244,18 +254,19 @@ def list_keyframes(path: str, t0: float, t1: float) -> list[float]:
                 except ValueError:
                     continue
         if ts is not None:
-            kfs.append(ts)
+            kfs.append(ts - origin)
     kfs.sort()
     return kfs
 
 
-def next_keyframe_after(path: str, t: float, duration: float, eps: float = 1e-3) -> Optional[float]:
-    """找出嚴格大於 t 的第一個關鍵影格；找不到回傳 None。"""
+def next_keyframe_after(path: str, t: float, duration: float, eps: float = 1e-3,
+                        origin: float = 0.0) -> Optional[float]:
+    """找出嚴格大於 t 的第一個關鍵影格；找不到回傳 None。（origin 見 list_keyframes）"""
     window = 12.0
     start = max(0.0, t - 1.0)
     while start < duration:
         end = min(duration, start + window)
-        for k in list_keyframes(path, start, end):
+        for k in list_keyframes(path, start, end, origin):
             if k > t + eps:
                 return k
         if end >= duration:
@@ -265,11 +276,12 @@ def next_keyframe_after(path: str, t: float, duration: float, eps: float = 1e-3)
     return None
 
 
-def keyframe_at_or_before(path: str, t: float, eps: float = 1e-3) -> Optional[float]:
+def keyframe_at_or_before(path: str, t: float, eps: float = 1e-3,
+                          origin: float = 0.0) -> Optional[float]:
     back = 12.0
     while back <= 600.0:
         lo = max(0.0, t - back)
-        kfs = [k for k in list_keyframes(path, lo, t + 0.05) if k <= t + eps]
+        kfs = [k for k in list_keyframes(path, lo, t + 0.05, origin) if k <= t + eps]
         if kfs:
             return kfs[-1]
         if lo <= 0.0:

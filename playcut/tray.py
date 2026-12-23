@@ -19,6 +19,34 @@ from .i18n import tr
 
 IDLE_MINUTES = 5
 
+# 換新程序待命時，舊程序用這個環境變數告訴新程序「剛剛播的是哪個檔」
+RELEASED_FILE_ENV = "PLAYCUT_RELEASED_FILE"
+
+# 這個程序是否碰過使用者的檔案（開過影片、用過檔案對話框…）。
+# Windows 的檔案對話框會把檔案總管的縮圖 / 屬性處理元件載入到「我們的程序」裡，
+# 這些元件可能把影片對應到記憶體而一直不放，連 mpv 已經關檔都還是刪不掉；
+# 唯一保證乾淨的作法，就是縮到系統匣時換一個全新的程序待命。
+_files_touched = False
+
+
+def mark_files_touched() -> None:
+    global _files_touched
+    _files_touched = True
+
+
+def files_touched() -> bool:
+    return _files_touched
+
+
+def is_instance_running(timeout_ms: int = 300) -> bool:
+    """只檢查有沒有 PlayCut 在跑，不送任何東西（不會把對方的視窗叫出來）。"""
+    sock = QLocalSocket()
+    sock.connectToServer(_server_name())
+    ok = sock.waitForConnected(timeout_ms)
+    if ok:
+        sock.disconnectFromServer()
+    return ok
+
 
 def tray_supported() -> bool:
     """目前只在 Windows 啟用（macOS 關視窗本來就留在 Dock，不需要）。"""
@@ -120,6 +148,8 @@ class SingleInstanceServer(QObject):
 class TrayController(QObject):
     """系統匣圖示、關窗時縮小、閒置自動結束。"""
 
+    _selfLocking = Signal()     # 背景檢查發現鎖住影片的就是我們自己
+
     def __init__(self, app, win, parent=None):
         super().__init__(parent)
         from PySide6.QtWidgets import QMenu, QSystemTrayIcon
@@ -147,6 +177,8 @@ class TrayController(QObject):
         self.idle.setInterval(IDLE_MINUTES * 60 * 1000)
         self.idle.timeout.connect(self.quit)
 
+        self._selfLocking.connect(self._quit_if_hidden)
+
         app.setQuitOnLastWindowClosed(False)
         win.tray_controller = self
 
@@ -171,6 +203,33 @@ class TrayController(QObject):
                 tr("PlayCut 已縮到系統匣，下次開啟會更快。\n"
                    "{n} 分鐘內沒再使用就會自動結束。", n=IDLE_MINUTES),
                 self.tray.icon(), 5000)
+
+    def verify_released(self, path: str, delay_ms: int = 3000):
+        """幾秒後檢查 path 是不是真的可以刪除了（在背景執行緒做，不卡介面）。
+
+        還被鎖著的話，把鎖住它的程序寫進 %TEMP%\\PlayCut-debug.log；
+        如果就是我們自己，直接完全結束，把檔案放掉。
+        """
+        if not path:
+            return
+        import threading
+
+        def _check():
+            from .mainwindow import _debug_log
+            from .procutil import delete_blocked, locking_processes
+            if not delete_blocked(path):
+                return
+            who = locking_processes(path)
+            _debug_log(f"still locked after close: {path!r} by {who} (self={os.getpid()})")
+            if any(pid == os.getpid() for pid, _name in who):
+                self._selfLocking.emit()
+
+        QTimer.singleShot(
+            delay_ms, self, lambda: threading.Thread(target=_check, daemon=True).start())
+
+    def _quit_if_hidden(self):
+        if not self.win.isVisible():
+            self.quit()
 
     def show_window(self, files: list[str] | None = None):
         if self._quitting:

@@ -95,7 +95,9 @@ def _install_mac_file_open(app, win) -> None:
 
 
 def _file_args(argv: list[str]) -> list[str]:
-    return [a for a in argv[1:] if not a.startswith("-") and os.path.exists(a)]
+    # 轉成絕對路徑：啟動後工作目錄會換掉
+    return [os.path.abspath(a) for a in argv[1:]
+            if not a.startswith("-") and os.path.exists(a)]
 
 
 def _install_tray(app, win) -> None:
@@ -129,6 +131,15 @@ def _bring_up(win, files):
             win.load(f)
 
 
+def _finish(code: int) -> int:
+    """事件迴圈結束後（設定已存、mpv 已關）：Windows 上直接結束程序，
+    避免 Python / Qt / 驅動的收尾卡住，留下看不見的殘留程序。"""
+    if sys.platform == "win32":
+        from playcut.procutil import hard_exit
+        hard_exit(code, flush_clipboard=True)
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
 
@@ -146,15 +157,28 @@ def main(argv: list[str] | None = None) -> int:
         from playcut.glformat import configure_surface_format
         configure_surface_format()
 
+        files = _file_args(argv)
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            # 雙擊影片開啟時，工作目錄是影片所在的資料夾；不換掉的話，
+            # 常駐期間那個資料夾會刪不掉
+            from playcut.procutil import base_dir
+            os.chdir(base_dir())
+
         _set_windows_app_id()
         app = QApplication(argv)
 
         # Windows：已經有 PlayCut 在背景（系統匣）的話，把檔案交給它就結束。
         # 這一步在載入 libmpv / 建主視窗之前做，所以第二次開啟幾乎是瞬間。
         single = sys.platform == "win32" and "--new-instance" not in argv
-        if single:
+        # --background：關窗縮到系統匣時，舊程序換一個全新的程序在系統匣待命用
+        background = "--background" in argv
+        if background:
+            from playcut.tray import is_instance_running, tray_supported
+            if not single or not tray_supported() or is_instance_running():
+                return 0      # 沒有系統匣可待命，或已經有別的 PlayCut 在跑了
+        elif single:
             from playcut.tray import forward_to_running_instance
-            if forward_to_running_instance(_file_args(argv)):
+            if forward_to_running_instance(files):
                 return 0
         app.setApplicationName("PlayCut")
         app.setOrganizationName("PlayCut")
@@ -175,19 +199,31 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         return _crash(str(exc), traceback.format_exc())
 
+    if background:
+        from playcut.tray import is_instance_running
+        if is_instance_running():
+            return _finish(0)   # 載入期間使用者已經自己開了一個 PlayCut，讓給它
     if single:
         _install_tray(app, win)
 
+    if background:
+        tc = getattr(app, "_playcut_tray", None)
+        if tc is None:
+            return 0
+        from playcut.tray import RELEASED_FILE_ENV
+        tc.verify_released(os.environ.pop(RELEASED_FILE_ENV, ""))
+        tc.window_hidden()    # 不開視窗，直接在系統匣待命（閒置逾時一樣會自動結束）
+        return _finish(app.exec())
+
     win.showMaximized()   # 每次開啟都放到最大
 
-    files = _file_args(argv)
     if files:
         win.load(files[0])
 
     if sys.platform == "darwin":
         _install_mac_file_open(app, win)
 
-    return app.exec()
+    return _finish(app.exec())
 
 
 if __name__ == "__main__":

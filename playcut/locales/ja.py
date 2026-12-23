@@ -431,6 +431,10 @@ T = {
 
     # ---- HDR ----
     "HDR 影片色調映射": "HDR トーンマッピング",
+    "HDR 輸出模式（HDR 螢幕用，需重新啟動）": "HDR 出力モード（HDR モニター用、再起動が必要）",
+    "開啟後，Windows 啟用 HDR 時會輸出真正的 HDR 畫面（跟手機一樣不會過曝）；Windows 沒開 HDR 時則照樣轉成 SDR。僅支援 Windows，切換後要重新啟動 PlayCut。": "オンにすると、Windows の HDR が有効なときに本物の HDR で出力します（スマホと同じく白飛びしません）。Windows の HDR がオフのときは従来どおり SDR に変換します。Windows のみ。切り替え後は PlayCut の再起動が必要です。",
+    "HDR 輸出模式會在重新啟動 PlayCut 後套用。要現在重新啟動嗎？": "HDR 出力モードは PlayCut の再起動後に適用されます。今すぐ再起動しますか？",
+    "HDR 影片（{kind}）→ HDR 輸出模式": "HDR 動画（{kind}）→ HDR 出力モード",
     "Hable（柔和，最不易過曝，推薦）": "Hable（ソフト、白飛びしにくい・おすすめ）",
     "Mobius（保留中間調，較亮）": "Mobius（中間調を保持、やや明るい）",
     "Reinhard（簡單壓縮亮部）": "Reinhard（ハイライトを単純に圧縮）",

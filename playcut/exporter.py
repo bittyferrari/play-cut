@@ -535,6 +535,37 @@ def _inputs_with_delay(src: str, v_start: float, delay: float, has_audio: bool,
     return args, maps, pad
 
 
+# ffmpeg 對「沒有 AVFMT_SEEK_TO_PTS 旗標」的格式（MKV、TS…），只要影片有 B-frame，
+# 就會把輸入端 -ss 的 seek 目標往前退 3/23 秒（≈0.1304s）。
+COPY_SEEK_LEAD = 0.15
+
+
+def _copy_inputs(src: str, kf: float, delay: float,
+                 has_audio: bool) -> tuple[list[str], list[str], float]:
+    """串流複製畫面、且起點 kf 是關鍵影格時的輸入參數。
+
+    直接 `-ss kf` 的話，MKV / TS 會因為上面那個往前退的機制落到「上一個」關鍵影格，
+    尾段就多帶一整個 GOP：接縫後畫面重播一段，而聲音是精準從 kf 開始的，
+    於是後面整段聲音都對不上。
+
+    做法：畫面輸入 seek 到 kf + COPY_SEEK_LEAD（退回來之後仍然 >= kf，會落在 kf 這格），
+    再用 -itsoffset 把時間戳拉回來，讓 kf 那一格的時間正好是 0；
+    聲音用另一個輸入精準 seek 到 kf - delay，兩邊在 0 對齊。
+    """
+    args = ["-ss", f"{kf + COPY_SEEK_LEAD:.6f}", "-itsoffset", f"{COPY_SEEK_LEAD:.6f}",
+            "-i", src]
+    maps = ["-map", "0:v:0"]
+    if not has_audio:
+        return args, maps, 0.0
+    a_start = kf - delay
+    pad = 0.0
+    if a_start < 0:
+        pad, a_start = -a_start, 0.0
+    args += ["-ss", f"{a_start:.6f}", "-i", src]
+    maps += ["-map", "1:a:0"]
+    return args, maps, pad
+
+
 def _build_part_cmd(src: str, info: MediaInfo, start: float, duration: float,
                     out_path: str, opts: ExportOptions, *,
                     copy_video: bool, delay: float,
@@ -546,7 +577,11 @@ def _build_part_cmd(src: str, info: MediaInfo, start: float, duration: float,
     first_pass = bool(vpass and vpass[0] == 1)
     has_audio = info.has_audio and not first_pass
 
-    in_args, maps, pad = _inputs_with_delay(src, start, delay, has_audio, accurate=not copy_video)
+    if copy_video and start > 0:
+        in_args, maps, pad = _copy_inputs(src, start, delay, has_audio)
+    else:
+        in_args, maps, pad = _inputs_with_delay(src, start, delay, has_audio,
+                                                accurate=not copy_video)
     cmd += in_args
     cmd += maps
 
@@ -762,10 +797,18 @@ def plan_smart_cut(src: str, info: MediaInfo, start: float, end: float) -> tuple
     回傳 (join_time, 說明)。join_time == start 代表整段都可以直接複製，
     join_time >= end 代表整段都要重新編碼。
     """
-    kfs = list_keyframes(src, max(0.0, start - 0.05), start + 0.05)
+    fmt = str(info.raw.get("format", {}).get("format_name") or "")
+    if any(n in fmt.split(",") for n in ("mpegts", "mpeg", "mpegvideo")):
+        # TS / PS 的 seek 不保證落在關鍵影格，串流複製的尾段會從錯的地方開始
+        return end, tr("這個格式無法精準串流複製，整段重新編碼")
+    try:
+        origin = float(info.raw.get("format", {}).get("start_time") or 0.0)
+    except (TypeError, ValueError):
+        origin = 0.0
+    kfs = list_keyframes(src, max(0.0, start - 0.05), start + 0.05, origin)
     if any(abs(k - start) <= EPS for k in kfs):
         return start, tr("起點剛好落在關鍵影格，整段串流複製")
-    nxt = next_keyframe_after(src, start, info.duration or end + 1.0)
+    nxt = next_keyframe_after(src, start, info.duration or end + 1.0, origin=origin)
     if nxt is None or nxt >= end - EPS:
         return end, tr("起點到終點之間沒有關鍵影格，整段重新編碼")
     return nxt, tr("重新編碼 {a:.3f}s–{b:.3f}s（{d:.3f}s），其餘串流複製",
@@ -817,7 +860,8 @@ def export_segment(src: str, info: MediaInfo, seg: Segment, out_path: str,
     if join <= start + EPS:
         # 起點正好是關鍵影格 -> 直接複製
         prog(0.05, note)
-        cmd = _build_lossless_cmd(src, info, start, dur, out_path, opts, delay)
+        cmd = _build_part_cmd(src, info, start, dur, out_path, opts,
+                              copy_video=True, delay=delay)
         runner.exec(cmd, dur, lambda f: prog(0.05 + f * 0.93, tr("串流複製中…")))
         prog(1.0, tr("完成"))
         return out_path

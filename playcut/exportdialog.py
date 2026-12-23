@@ -16,6 +16,7 @@ from . import exporter as EX
 from . import subtitles as SUB
 from .ffio import fmt_time
 from .i18n import N_, tr
+from .tray import mark_files_touched
 
 
 class ExportWorker(QObject):
@@ -441,6 +442,7 @@ class ExportDialog(QDialog):
         self.crf.setEnabled(re_enc and not target)
 
     def _pick_dir(self):
+        mark_files_touched()
         d = QFileDialog.getExistingDirectory(self, tr("選擇輸出資料夾"),
                                              self.out_dir.text())
         if d:

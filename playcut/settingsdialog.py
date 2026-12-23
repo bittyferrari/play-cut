@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
 
 from . import i18n
 from .i18n import N_, tr
+from .tray import mark_files_touched
 from .shortcuts import ShortcutEditor, ShortcutEntry
 
 # QSettings 鍵 -> 預設值（型別也由預設值決定）
@@ -39,6 +40,7 @@ DEFAULTS: Dict[str, object] = {
     "screenshotClipboard": False,
     "screenshotDir": "",       # 空字串 = 影片所在的資料夾
     # 畫面
+    "hdrOutput": False,        # True = 真正的 HDR 輸出（Windows，需重新啟動）
     "hdrToneMapping": "hable",
     "hdrPeakDetect": True,
     "hdrBoost": True,
@@ -340,6 +342,7 @@ class SettingsDialog(QDialog):
 
     def _browse_shot_dir(self):
         start = self.ed_shot_dir.text().strip() or str(Path.home())
+        mark_files_touched()
         d = QFileDialog.getExistingDirectory(self, tr("選擇截圖資料夾"), start)
         if d:
             self.ed_shot_dir.setText(str(Path(d)))
@@ -348,6 +351,12 @@ class SettingsDialog(QDialog):
     def _build_display(self) -> QWidget:
         w, v = self._page()
         g, f = self._group(tr("HDR 影片色調映射"))
+        cb_out = self._check("hdrOutput", tr("HDR 輸出模式（HDR 螢幕用，需重新啟動）"))
+        cb_out.setEnabled(sys.platform == "win32")      # 只支援 Windows
+        f.addRow(cb_out)
+        f.addRow(self._note(tr(
+            "開啟後，Windows 啟用 HDR 時會輸出真正的 HDR 畫面（跟手機一樣不會過曝）；"
+            "Windows 沒開 HDR 時則照樣轉成 SDR。僅支援 Windows，切換後要重新啟動 PlayCut。")))
         f.addRow(tr("映射方式"), self._combo(
             "hdrToneMapping", [(k, tr(label)) for k, label in HDR_CHOICES]))
         f.addRow(self._check("hdrPeakDetect", tr("動態峰值偵測（依畫面亮度自動調整）")))

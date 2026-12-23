@@ -34,6 +34,8 @@ from . import i18n
 from . import keepawake
 from . import winmax
 from .i18n import N_, tr, tr_for
+from .procutil import delete_blocked, hard_exit, spawn_detached
+from .tray import RELEASED_FILE_ENV, mark_files_touched
 
 VIDEO_FILTER = N_("影片檔 (*.mp4 *.mkv *.mov *.avi *.wmv *.flv *.webm *.ts *.m2ts "
                 "*.mpg *.mpeg *.m4v *.rmvb *.3gp *.vob *.ogv);;所有檔案 (*.*)")
@@ -529,6 +531,12 @@ class MainWindow(QMainWindow):
         self._speed_step = 0.1
         m.addSeparator()
         sub = m.addMenu(tr("HDR 影片色調映射"))
+        from .mpvwidget import HDR_OUTPUT_SUPPORTED
+        self.act_hdr_output = sub.addAction(tr("HDR 輸出模式（HDR 螢幕用，需重新啟動）"))
+        self.act_hdr_output.setCheckable(True)
+        self.act_hdr_output.setEnabled(HDR_OUTPUT_SUPPORTED)
+        self.act_hdr_output.toggled.connect(lambda on: self._set_hdr_output(on))
+        sub.addSeparator()
         group = QActionGroup(self)
         group.setExclusive(True)
         for mode, label in HDR_CHOICES:
@@ -613,15 +621,20 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is btn_now:
             self.restart_app()
 
-    def restart_app(self):
-        """關掉目前視窗（會照常存檔），再用同樣的方式啟動一個新的 PlayCut。"""
-        from PySide6.QtCore import QProcess
+    @staticmethod
+    def _relaunch_args() -> list[str]:
+        """用跟現在一樣的方式再啟動一次 PlayCut 時要帶的參數（不含檔案）。"""
         if getattr(sys, "frozen", False):
             args = []
         else:
             script = sys.argv[0] if sys.argv and sys.argv[0] else ""
             args = [script] if script and os.path.exists(script) else ["-m", "playcut"]
-        args += [a for a in sys.argv[1:] if a.startswith("-")]
+        args += [a for a in sys.argv[1:] if a.startswith("-") and a != "--background"]
+        return args
+
+    def restart_app(self):
+        """關掉目前視窗（會照常存檔），再用同樣的方式啟動一個新的 PlayCut。"""
+        args = self._relaunch_args()
         if self.current_file:
             args.append(self.current_file)
         # 新的程式啟動前先把旗標與視窗設定存好
@@ -629,7 +642,7 @@ class MainWindow(QMainWindow):
         tc = getattr(self, "tray_controller", None)
         if tc is not None:
             tc.stop_listening()   # 不然新程序會以為我們還在，把自己關掉
-        if not QProcess.startDetached(sys.executable, args):
+        if not spawn_detached(args):
             if tc is not None:
                 tc.start_listening()
             QMessageBox.information(self, tr("語言"),
@@ -813,6 +826,9 @@ class MainWindow(QMainWindow):
         dlg.applied.connect(self._settings_applied)
         dlg.exec()
         dlg.deleteLater()
+        if getattr(self, "_hdr_output_prompt", False):
+            self._hdr_output_prompt = False
+            self._set_hdr_output(self.settings.value("hdrOutput", False, bool))
 
     def _settings_applied(self, prefs: dict, shortcuts: dict):
         self.apply_prefs(prefs)
@@ -844,6 +860,14 @@ class MainWindow(QMainWindow):
         self._sync_screenshot_ui()
 
         # HDR：有變才重設（會讓 mpv 重新設定濾鏡）
+        if bool(new["hdrOutput"]) != bool(old["hdrOutput"]):
+            self.act_hdr_output.blockSignals(True)
+            self.act_hdr_output.setChecked(bool(new["hdrOutput"]))
+            self.act_hdr_output.blockSignals(False)
+            s.setValue("hdrOutput", bool(new["hdrOutput"]))
+            # 等設定視窗關掉再問要不要重新啟動（open_settings 裡處理）
+            self._hdr_output_prompt = True
+
         hdr = ("hdrToneMapping", "hdrPeakDetect", "hdrBoost")
         if any(new[k] != old[k] for k in hdr):
             for act, k in ((self.act_hdr_peak, "hdrPeakDetect"),
@@ -909,6 +933,7 @@ class MainWindow(QMainWindow):
     # ==================================================================
     def open_file(self):
         last = self.settings.value("lastDir", "", str)
+        mark_files_touched()
         path, _ = QFileDialog.getOpenFileName(self, tr("開啟影片"), last, tr(VIDEO_FILTER))
         if path:
             if SUB.is_subtitle(path):
@@ -931,6 +956,7 @@ class MainWindow(QMainWindow):
         if self.current_file and self.chk_autosave.isChecked() and len(self.markers):
             self._autosave()
 
+        mark_files_touched()
         self.current_file = path
         self.settings.setValue("lastDir", str(Path(path).parent))
         self.markers.clear()
@@ -979,6 +1005,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, tr("還沒開啟影片"), tr("請先開啟影片，再載入字幕檔。"))
             return
         last = str(Path(self.current_file).parent)
+        mark_files_touched()
         paths, _ = QFileDialog.getOpenFileNames(self, tr("載入字幕檔"), last, tr(SUB.SUB_FILTER))
         for p in paths:
             self.add_subtitle_file(p)
@@ -1398,6 +1425,7 @@ class MainWindow(QMainWindow):
         if not self.current_file:
             return
         default = str(MarkerList.project_path(self.current_file))
+        mark_files_touched()
         path, _ = QFileDialog.getSaveFileName(self, tr("另存旗標檔"), default,
                                               "JSON (*.json)")
         if not path:
@@ -1412,6 +1440,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(tr("已儲存 {path}", path=path), 5000)
 
     def load_markers_file(self):
+        mark_files_touched()
         path, _ = QFileDialog.getOpenFileName(self, tr("載入旗標檔"), "",
                                               "JSON (*.json)")
         if path:
@@ -1432,6 +1461,7 @@ class MainWindow(QMainWindow):
         if not len(self.markers):
             return
         default = str(Path(self.current_file or "markers").with_suffix(".csv"))
+        mark_files_touched()
         path, _ = QFileDialog.getSaveFileName(self, tr("匯出 CSV"), default,
                                               "CSV (*.csv)")
         if path:
@@ -1586,6 +1616,7 @@ class MainWindow(QMainWindow):
 
     def choose_screenshot_dir(self):
         start = self.settings.value("screenshotDir", "", str) or str(self._screenshot_dir())
+        mark_files_touched()
         d = QFileDialog.getExistingDirectory(self, tr("選擇截圖資料夾"), start)
         if d:
             self.settings.setValue("screenshotDir", str(Path(d)))
@@ -1636,6 +1667,22 @@ class MainWindow(QMainWindow):
         self.video.set_hdr_tonemap(mode, self.act_hdr_peak.isChecked(),
                                    self.act_hdr_boost.isChecked())
 
+    def _set_hdr_output(self, on: bool):
+        """HDR 輸出模式：存起來，問要不要立刻重新啟動（播放畫面的繪圖方式啟動時就決定了）。"""
+        self.settings.setValue("hdrOutput", bool(on))
+        self.settings.sync()
+        if bool(on) == self.video.native_hdr:
+            return          # 跟目前執行中的模式一樣，不用重新啟動
+        box = QMessageBox(QMessageBox.Question,
+                          tr("HDR 輸出模式（HDR 螢幕用，需重新啟動）"),
+                          tr("HDR 輸出模式會在重新啟動 PlayCut 後套用。要現在重新啟動嗎？"),
+                          parent=self)
+        btn_now = box.addButton(tr("立即重新啟動"), QMessageBox.AcceptRole)
+        box.addButton(tr("稍後"), QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_now:
+            self.restart_app()
+
     def _set_hdr_peak(self, on: bool):
         self.settings.setValue("hdrPeakDetect", bool(on))
         self._set_hdr_mode(self.settings.value("hdrToneMapping", "hable", str))
@@ -1646,7 +1693,10 @@ class MainWindow(QMainWindow):
 
     def _on_hdr_changed(self, kind: str):
         self.video.apply_hdr_boost()
-        if kind:
+        if kind and self.video.native_hdr:
+            self.statusBar().showMessage(
+                tr("HDR 影片（{kind}）→ HDR 輸出模式", kind=kind), 6000)
+        elif kind:
             mode = self.settings.value("hdrToneMapping", "hable", str)
             self.statusBar().showMessage(
                 tr("HDR 影片（{kind}）→ 已轉換為 SDR 顯示（{mode}）", kind=kind, mode=mode),
@@ -1747,6 +1797,11 @@ class MainWindow(QMainWindow):
             self.settings.value("pausedBadge", False, bool))
         self._set_paused_badge(self.act_paused_badge.isChecked())
         self._set_speed_step(float(self._prefs["speedStep"]))
+        self.act_hdr_output.blockSignals(True)
+        self.act_hdr_output.setChecked(self.settings.value("hdrOutput", False, bool))
+        self.act_hdr_output.blockSignals(False)
+        # HDR 輸出模式下畫面沒有被壓成 SDR，不需要色彩增強
+        self.act_hdr_boost.setEnabled(not self.video.native_hdr)
         self.act_hdr_peak.blockSignals(True)
         self.act_hdr_peak.setChecked(self.settings.value("hdrPeakDetect", True, bool))
         self.act_hdr_peak.blockSignals(False)
@@ -1779,6 +1834,38 @@ class MainWindow(QMainWindow):
         else:
             self.close()
             QApplication.quit()
+
+    def _handoff_to_fresh_process(self, tc) -> bool:
+        """縮到系統匣時，如果這個程序碰過檔案，就改成：
+        啟動一個全新的 PlayCut 在系統匣待命（--background，不開視窗），自己完全結束。
+
+        自己結束 → 作業系統保證這個程序開過的所有檔案都被放掉。
+        新程序一定要用 spawn_detached 啟動（不繼承 handle），否則我們手上的影片
+        handle 會被複製過去，檔案反而被待命的程序一直鎖著（見 procutil.py）。
+        呼叫前要先 _save_state()。
+        回傳 True 代表已經交接、自己正在結束。
+        """
+        from .tray import files_touched
+        if not files_touched():
+            return False
+        args = self._relaunch_args() + ["--background"]
+        # 讓新程序幾秒後檢查這個檔是不是真的放掉了，沒有的話記下是誰鎖住的
+        env = {RELEASED_FILE_ENV: self.current_file}
+        tc.stop_listening()   # 先讓出單一實例名稱，新程序才聽得到
+        if not spawn_detached(args, env):
+            tc.start_listening()
+            _debug_log("handoff: failed to start background instance")
+            return False
+        self.hide()
+        if EXIT_WATCHDOG_ENABLED:
+            # 該存的都存了，直接結束，不等 mpv / 顯示卡驅動收尾：那段可能卡住好幾秒，
+            # 期間影片一直被鎖著
+            tc.tray.hide()
+            QTimer.singleShot(0, lambda: hard_exit(0, flush_clipboard=True))
+        else:
+            # 等這次 closeEvent 跑完再結束：在 closeEvent 裡再呼叫 close() 會被 Qt 忽略
+            QTimer.singleShot(0, tc.quit)
+        return True
 
     def _unload_video(self) -> bool:
         """縮到系統匣時：停止播放、清掉目前的影片，下次叫出來是乾淨的新視窗。
@@ -1826,6 +1913,9 @@ class MainWindow(QMainWindow):
         if tc is not None and not tc.quitting:
             if self.settings.value("closeToTray", True, bool):
                 self._save_state()
+                if self._handoff_to_fresh_process(tc):
+                    ev.ignore()
+                    return
                 if self._unload_video():
                     ev.ignore()
                     self.hide()
@@ -1848,41 +1938,15 @@ class MainWindow(QMainWindow):
 
 
 def _wait_file_unlocked(path: str, timeout: float = 2.0) -> bool:
-    """Windows：確認檔案現在「可以被刪除」。
-
-    用 DELETE 權限 + 完全共用（讀 / 寫 / 刪除）試開一次：只有當某個程式開著這個檔
-    而且「不允許別人刪除」時才會失敗（ERROR_SHARING_VIOLATION），這正好就是檔案總管
-    刪不掉的條件。不讀取檔案內容，所以也不會觸發防毒軟體掃描、反過來把檔案鎖住。
-
-    其他平台刪除開著的檔案不會失敗，直接回傳 True。
-    """
-    if sys.platform != "win32" or not os.path.exists(path):
-        return True
-    import ctypes
+    """等到檔案「可以被刪除」為止；逾時回傳 False。（非 Windows 直接回傳 True）"""
     import time
-    from ctypes import wintypes
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.HANDLE]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    DELETE = 0x00010000
-    SHARE_ALL = 0x1 | 0x2 | 0x4            # FILE_SHARE_READ | WRITE | DELETE
-    OPEN_EXISTING, ERROR_SHARING_VIOLATION = 3, 32
-    INVALID = ctypes.c_void_p(-1).value
     deadline = time.monotonic() + timeout
-    while True:
-        h = k32.CreateFileW(path, DELETE, SHARE_ALL, None, OPEN_EXISTING, 0, None)
-        if h and h != INVALID:
-            k32.CloseHandle(h)
-            return True
-        if ctypes.get_last_error() != ERROR_SHARING_VIOLATION:
-            return True        # 其他錯誤（權限等）跟「被佔用」無關，不擋
+    while delete_blocked(path):
         if time.monotonic() >= deadline:
             return False
         QApplication.processEvents()
         time.sleep(0.05)
+    return True
 
 
 # 只有真正從 __main__ 啟動的程式才開啟（測試裡關視窗不能把整個 pytest 砍掉）
@@ -1898,7 +1962,7 @@ def _arm_exit_watchdog(seconds: float = 6.0) -> None:
 
     def _kill():
         _debug_log("exit watchdog fired: forcing process exit")
-        os._exit(0)
+        hard_exit(0)
 
     t = threading.Timer(seconds, _kill)
     t.daemon = True

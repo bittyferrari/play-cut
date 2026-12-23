@@ -3,6 +3,15 @@
 主要走 libmpv 的 render API + QOpenGLWidget：畫面是由 Qt 自己畫出來的，
 所以觸控 / 滑鼠事件與疊加層（OSD）都能正常運作。
 如果 render API 起不來，會自動退回傳統的 `--wid` 內嵌模式。
+
+HDR 輸出模式（Windows，設定 hdrOutput = True，需重新啟動）
+--------------------------------------------------------
+render API 只能畫進 Qt 的 8-bit SDR OpenGL 畫面，HDR 影片一定得先壓成 SDR。
+要讓 HDR 螢幕收到真正的 HDR10 訊號，只能讓 mpv 自己開 D3D11 swapchain：
+  * 播放畫面改成原生子視窗（--wid），vo=gpu-next、gpu-api=d3d11、
+    target-colorspace-hint=yes → Windows 開啟 HDR 時輸出 HDR，沒開時 mpv 自己轉 SDR。
+  * 原生視窗上沒辦法再用 Qt 疊東西，所以 OSD 與手勢改由一個跟著播放畫面走的
+    透明無框視窗（_HdrOverlay）負責：它畫 OSD，並把滑鼠 / 觸控 / 拖放轉交回來。
 """
 from __future__ import annotations
 
@@ -15,8 +24,8 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QOpenGLContext, QPainter, QSurfaceFormat
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QOpenGLContext, QPainter, QSurfaceFormat
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -133,8 +142,86 @@ HDR_MODES = ("hable", "mobius", "reinhard", "bt.2390", "clip")
 HDR_DEFAULT = "hable"
 
 
-class MpvWidget(QOpenGLWidget):
-    """會發出 Qt signal 的 mpv 播放畫面。"""
+def _native_hdr_requested() -> bool:
+    """啟動時決定要不要走 HDR 輸出模式（只支援 Windows）。
+
+    環境變數 PLAYCUT_HDR_OUTPUT=1/0 可以強制開關（測試、疑難排解用）。"""
+    if sys.platform != "win32":
+        return False
+    env = os.environ.get("PLAYCUT_HDR_OUTPUT")
+    if env is not None:
+        return env.strip().lower() not in ("", "0", "no", "false", "off")
+    try:
+        from PySide6.QtCore import QSettings
+        return bool(QSettings("PlayCut", "PlayCut").value("hdrOutput", False, bool))
+    except Exception:
+        return False
+
+
+# 這個值在程式啟動時就固定下來；改設定要重新啟動才會生效
+NATIVE_HDR = _native_hdr_requested()
+HDR_OUTPUT_SUPPORTED = sys.platform == "win32"
+_VideoBase = QWidget if NATIVE_HDR else QOpenGLWidget
+
+
+class _HdrOverlay(QWidget):
+    """HDR 輸出模式用：蓋在原生播放視窗上的透明無框視窗。
+
+    * 畫 OSD（呼叫宿主的 paint_overlay）。
+    * 滑鼠 / 觸控 / 滾輪事件原封不動轉給宿主（VideoView），手勢程式碼不用改。
+    * 拖放檔案轉給主視窗。
+    整個視窗填 alpha=1 的黑色：完全透明（alpha=0）的像素在 Windows 上會讓
+    滑鼠點擊直接穿透，事件就收不到了；1/255 的黑色肉眼看不出來。
+    """
+
+    _FORWARD = {
+        QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+        QEvent.MouseButtonDblClick, QEvent.MouseMove, QEvent.Wheel,
+        QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd,
+        QEvent.TouchCancel, QEvent.ContextMenu,
+    }
+    _DND = {QEvent.DragEnter, QEvent.DragMove, QEvent.DragLeave, QEvent.Drop}
+
+    def __init__(self, host: QWidget):
+        super().__init__(host.window(),
+                         Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self._host = host
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_AcceptTouchEvents, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        try:
+            self._host.paint_overlay(p)
+        except Exception:
+            pass
+        p.end()
+
+    def event(self, ev):
+        t = ev.type()
+        if t in self._FORWARD:
+            return self._host.event(ev)
+        if t in self._DND:
+            return self._host.window().event(ev)
+        if t == QEvent.WindowActivate:
+            # 點到疊層時把焦點還給主視窗，快捷鍵才會繼續有作用
+            win = self._host.window()
+            if win is not self and win.isVisible():
+                QTimer.singleShot(0, win.activateWindow)
+        return super().event(ev)
+
+
+class MpvWidget(_VideoBase):
+    """會發出 Qt signal 的 mpv 播放畫面。
+
+    一般模式是 QOpenGLWidget（render API）；HDR 輸出模式是 QWidget + 原生子視窗。"""
 
     positionChanged = Signal(float)
     durationChanged = Signal(float)
@@ -152,6 +239,9 @@ class MpvWidget(QOpenGLWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self._overlay: Optional[_HdrOverlay] = None
+        self._surface: Optional[QWidget] = None
+        self._overlay_win: Optional[QWidget] = None
         if mpv is None:
             raise RuntimeError(
                 _libmpv_missing_hint() + "\n"
@@ -189,6 +279,10 @@ class MpvWidget(QOpenGLWidget):
             "screenshot_tag_colorspace": "no",
             "screenshot_high_bit_depth": "no",
         }
+        vo = "libmpv"
+        if NATIVE_HDR:
+            vo = "gpu-next"
+            extra.update(self._setup_native_surface())
         if os.environ.get("PLAYCUT_AO"):          # 測試 / 無音效裝置時可指定 null
             extra["ao"] = os.environ["PLAYCUT_AO"]
         if os.environ.get("PLAYCUT_MPV_LOG"):     # 疑難排解用
@@ -202,7 +296,7 @@ class MpvWidget(QOpenGLWidget):
                     extra[k.strip().replace("-", "_")] = v.strip()
 
         self.mpv = mpv.MPV(
-            vo="libmpv",
+            vo=vo,
             keep_open="yes",
             osc=False,
             osd_level=0,
@@ -225,7 +319,8 @@ class MpvWidget(QOpenGLWidget):
         self._repaint_timer = QTimer(self)
         self._repaint_timer.setInterval(200)
         self._repaint_timer.timeout.connect(self._request_update)
-        self._repaint_timer.start()
+        if not NATIVE_HDR:          # 原生模式由 mpv 自己畫，不需要
+            self._repaint_timer.start()
 
         self._wire_properties()
 
@@ -310,6 +405,109 @@ class MpvWidget(QOpenGLWidget):
             self.fileLoaded.emit(path)
 
     # ------------------------------------------------------------------
+    # HDR 輸出模式：原生子視窗 + 疊層
+    # ------------------------------------------------------------------
+    def _setup_native_surface(self) -> dict:
+        """建立給 mpv 用的原生子視窗與 OSD 疊層，回傳要加給 mpv 的選項。"""
+        surf = QWidget(self)
+        # 只讓這個子元件變成原生視窗，不要連帶把整個主視窗都變成原生的
+        surf.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+        surf.setAttribute(Qt.WA_NativeWindow, True)
+        surf.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        surf.setAutoFillBackground(True)
+        pal = surf.palette()
+        pal.setColor(surf.backgroundRole(), QColor(0, 0, 0))
+        surf.setPalette(pal)
+        surf.setGeometry(self.rect())
+        self._surface = surf
+        wid = int(surf.winId())
+
+        self._overlay = _HdrOverlay(self)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(0)
+        self._sync_timer.timeout.connect(self._sync_overlay)
+
+        return {
+            "wid": str(wid),
+            "gpu_api": "d3d11",
+            # 讓 mpv 依螢幕狀態切換 swapchain 色彩空間：
+            # Windows 開 HDR → 輸出 HDR10（PQ / BT.2020）；沒開 → 照樣轉成 SDR
+            "target_colorspace_hint": "yes",
+            "cursor_autohide": "no",
+        }
+
+    def _schedule_overlay_sync(self):
+        if self._overlay is not None and not self._destroyed:
+            self._sync_timer.start()
+
+    def _sync_overlay(self):
+        ov = self._overlay
+        if ov is None or self._destroyed:
+            return
+        win = self.window()
+        if self._overlay_win is not win and win is not self:
+            if self._overlay_win is not None:
+                self._overlay_win.removeEventFilter(self)
+            win.installEventFilter(self)
+            self._overlay_win = win
+        if not (self.isVisible() and win.isVisible() and not win.isMinimized()):
+            ov.hide()
+            return
+        ov.setGeometry(QRect(self.mapToGlobal(QPoint(0, 0)), self.size()))
+        if not ov.isVisible():
+            ov.show()
+        ov.update()
+
+    def eventFilter(self, obj, ev):
+        if obj is self._overlay_win and ev.type() in (
+                QEvent.Move, QEvent.Resize, QEvent.Show, QEvent.Hide,
+                QEvent.WindowStateChange):
+            self._schedule_overlay_sync()
+        return super().eventFilter(obj, ev)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self._surface is not None:
+            self._surface.setGeometry(self.rect())
+        self._schedule_overlay_sync()
+
+    def moveEvent(self, ev):
+        super().moveEvent(ev)
+        self._schedule_overlay_sync()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._schedule_overlay_sync()
+
+    def hideEvent(self, ev):
+        super().hideEvent(ev)
+        if self._overlay is not None:
+            self._overlay.hide()
+
+    def update(self, *args):
+        # OSD 在疊層上，重畫要轉給疊層
+        if self._overlay is not None:
+            self._overlay.update()
+        else:
+            super().update(*args)
+
+    def setCursor(self, cursor):
+        super().setCursor(cursor)
+        if self._overlay is not None:
+            self._overlay.setCursor(cursor)
+
+    def unsetCursor(self):
+        super().unsetCursor()
+        if self._overlay is not None:
+            self._overlay.unsetCursor()
+
+    @property
+    def native_hdr(self) -> bool:
+        """目前是不是 HDR 輸出模式。"""
+        return self._overlay is not None
+
+    # ------------------------------------------------------------------
     # OpenGL
     # ------------------------------------------------------------------
     def initializeGL(self):
@@ -392,6 +590,14 @@ class MpvWidget(QOpenGLWidget):
         if self._destroyed:
             return
         self._destroyed = True
+        if self._overlay is not None:
+            try:
+                if self._overlay_win is not None:
+                    self._overlay_win.removeEventFilter(self)
+                self._overlay.hide()
+                self._overlay.deleteLater()
+            except Exception:
+                pass
         # render context 必須在「自己的 OpenGL context 是 current」時釋放，
         # 否則 mpv 可能在結束時卡住 → 程式沒真的退出，影片檔就一直被鎖著。
         made_current = False
@@ -624,7 +830,8 @@ class MpvWidget(QOpenGLWidget):
         self.apply_hdr_boost()
 
     def apply_hdr_boost(self):
-        on = bool(self._hdr) and self._hdr_boost
+        # HDR 輸出模式不需要補色：畫面本來就沒被壓成 SDR
+        on = bool(self._hdr) and self._hdr_boost and not self.native_hdr
         try:
             self.mpv["saturation"] = self.HDR_BOOST_SATURATION if on else 0
             self.mpv["contrast"] = self.HDR_BOOST_CONTRAST if on else 0

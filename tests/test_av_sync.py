@@ -25,7 +25,7 @@ def sh(cmd):
                           stderr=subprocess.STDOUT).stdout.decode("utf-8", "replace")
 
 
-def make_source():
+def make_source(dst=SRC, extra=()):
     sh([
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", f"color=c=black:s=320x180:r=25:d={DUR}",
@@ -37,12 +37,12 @@ def make_source():
         "-g", "125", "-keyint_min", "125", "-sc_threshold", "0",
         "-bf", "3", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-ac", "2",
-        "-shortest", str(SRC),
+        "-shortest", *extra, str(dst),
     ])
-    assert SRC.exists()
+    assert dst.exists()
 
 
-def flash_times(path, limit=5):
+def flash_times(path, limit=20):
     out = sh(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path),
               "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
               "-f", "null", "-"])
@@ -62,7 +62,7 @@ def flash_times(path, limit=5):
     return times[:limit]
 
 
-def beep_times(path, limit=5):
+def beep_times(path, limit=20):
     out = sh(["ffmpeg", "-hide_banner", "-i", str(path),
               "-af", "silencedetect=n=-35dB:d=0.2", "-f", "null", "-"])
     ends = sorted(float(x) for x in re.findall(r"silence_end: (\d+\.?\d*)", out))
@@ -100,22 +100,44 @@ def report(tag, path, expect_first):
     return ok
 
 
+# 容器 start_time ≠ 0 的來源（OBS 的 MKV、有 edit list 的 MP4 都很常見）。
+# 以前智慧剪輯會把 ffprobe 的原始時間戳當成播放器時間，接點錯位 ->
+# 接縫後畫面重播一段、聲音整段對不上。
+VARIANTS = [
+    ("mp4", ".mp4", ()),
+    ("mkv start_time=1.4", ".mkv", ("-output_ts_offset", "1.4")),
+    ("mp4 start_time=0.5", ".mp4", ("-output_ts_offset", "0.5")),
+]
+
+
 def main():
     print(f"工作目錄 {WORK}")
-    make_source()
-    info = probe(str(SRC))
-    print("來源就緒（每秒閃光+嗶聲同時發生，關鍵影格每 5 秒，含 B-frame）")
-    print("原始檔本身的量測基準：")
-    report("source @12.36 參考", SRC, 0)  # 只看影音差與間距
-
     START, END = 12.36, 20.0
     expect_first = 13.0 - START  # 0.64
     all_ok = True
-    for mode in (EX.MODE_SMART, EX.MODE_REENCODE):
-        out = WORK / f"sync_{mode}.mkv"
-        EX.export_segment(str(SRC), info, EX.Segment(START, END), str(out),
-                          EX.ExportOptions(mode=mode), EX.Runner())
-        all_ok &= report(mode, out, expect_first)
+    for vi, (label, ext, extra) in enumerate(VARIANTS):
+        src = SRC if vi == 0 else WORK / f"sync_src{vi}{ext}"
+        make_source(src, extra)
+        info = probe(str(src))
+        print(f"\n========== 來源：{label}（每秒閃光+嗶聲，關鍵影格每 5 秒，含 B-frame）")
+        if vi == 0:
+            report("source @12.36 參考", src, 0)  # 只看影音差與間距
+        exp = expect_first
+        for mode in (EX.MODE_REENCODE, EX.MODE_SMART):
+            out = WORK / f"sync{vi}_{mode}.mkv"
+            EX.export_segment(str(src), info, EX.Segment(START, END), str(out),
+                              EX.ExportOptions(mode=mode), EX.Runner())
+            if vi > 0 and mode == EX.MODE_REENCODE:
+                # start_time ≠ 0 的來源，畫面本身會差幾十 ms（音訊 priming）；
+                # 以全重編碼的結果當基準，只檢查智慧剪輯跟它一致
+                ft = flash_times(out)
+                exp = ft[0] if ft else expect_first
+            all_ok &= report(f"{label} / {mode}", out, exp)
+        # 起點剛好在關鍵影格（整段串流複製）
+        out = WORK / f"sync{vi}_kf.mkv"
+        EX.export_segment(str(src), info, EX.Segment(15.0, 22.0), str(out),
+                          EX.ExportOptions(mode=EX.MODE_SMART), EX.Runner())
+        all_ok &= report(f"{label} / smart 起點=關鍵影格", out, 0.0)
     print("\n" + ("全部通過 ✅" if all_ok else "有問題 ❌"))
     print(WORK)
     return 0 if all_ok else 1
